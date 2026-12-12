@@ -2,8 +2,6 @@
   "use strict";
 
   var TAB_ORDER = ["p", "x", "b", "n", "r"];
-  var TOKEN_SOURCE =
-    "(\\\\\\*)|\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)|(https?:\\/\\/[^\\s）)，。、]+)|\\*\\*([^*]+?)\\*\\*|\\*(?=\\S)([^*\\n]+?)\\*";
 
   var state = {
     days: [],
@@ -49,36 +47,278 @@
     return a;
   }
 
-  function appendRich(parent, text) {
+  function findMatchingBracket(str, startIdx) {
+    var depth = 0;
+    for (var pos = startIdx; pos < str.length; pos++) {
+      var ch = str.charAt(pos);
+      if (ch === "\n") return -1;
+      if (ch === "\\" && pos + 1 < str.length) {
+        pos++;
+        continue;
+      }
+      if (ch === "[") {
+        depth++;
+      } else if (ch === "]") {
+        depth--;
+        if (depth === 0) return pos;
+      }
+    }
+    return -1;
+  }
+
+  function findMatchingParenUrl(str, openIdx) {
+    if (str.charAt(openIdx) !== "(") return -1;
+    var rest = str.slice(openIdx + 1);
+    if (rest.indexOf("http://") !== 0 && rest.indexOf("https://") !== 0) return -1;
+    var depth = 1;
+    for (var pos = openIdx + 1; pos < str.length; pos++) {
+      var ch = str.charAt(pos);
+      if (/\s/.test(ch)) return -1;
+      if (ch === "(") {
+        depth++;
+      } else if (ch === ")") {
+        depth--;
+        if (depth === 0) return pos;
+      }
+    }
+    return -1;
+  }
+
+  function findInlineClosing(str, fromIdx, marker) {
+    var mLen = marker.length;
+    for (var pos = fromIdx; pos < str.length; pos++) {
+      var ch = str.charAt(pos);
+      if (ch === "\n") return -1;
+      if (ch === "\\" && pos + 1 < str.length) {
+        pos++;
+        continue;
+      }
+      if (ch === "[") {
+        var rb = findMatchingBracket(str, pos);
+        if (rb > pos && str.charAt(rb + 1) === "(") {
+          var rp = findMatchingParenUrl(str, rb + 1);
+          if (rp > rb + 1) {
+            pos = rp;
+            continue;
+          }
+        }
+      }
+      if (str.slice(pos, pos + mLen) === marker) {
+        if (mLen === 1 && str.slice(pos, pos + 2) === "**") {
+          pos++;
+          continue;
+        }
+        if (pos > fromIdx) {
+          var prev = str.charAt(pos - 1);
+          if (mLen === 2 || !/\s/.test(prev)) {
+            return pos;
+          }
+        }
+      }
+    }
+    return -1;
+  }
+
+  function scanBareUrl(str, startIdx) {
+    if (str.slice(startIdx, startIdx + 7) !== "http://" && str.slice(startIdx, startIdx + 8) !== "https://") {
+      return "";
+    }
+    var end = startIdx;
+    while (end < str.length) {
+      var ch = str.charAt(end);
+      if (/[\s），。、；！？「」『』《》【】<>"']/.test(ch)) break;
+      end++;
+    }
+    var raw = str.slice(startIdx, end);
+    var opens = 0;
+    var closes = 0;
+    for (var k = 0; k < raw.length; k++) {
+      if (raw.charAt(k) === "(") opens++;
+      else if (raw.charAt(k) === ")") closes++;
+    }
+    while (raw.length > 8) {
+      var tail = raw.charAt(raw.length - 1);
+      if (tail === ")" && closes > opens) {
+        raw = raw.slice(0, -1);
+        closes--;
+      } else if (tail === "." || tail === "," || tail === ";" || tail === ":") {
+        raw = raw.slice(0, -1);
+      } else {
+        break;
+      }
+    }
+    return raw;
+  }
+
+  function appendRich(parent, text, depth, inLink) {
     if (!text) return;
     var str = String(text);
-    var re = new RegExp(TOKEN_SOURCE, "g");
-    var last = 0;
-    var m;
-    while ((m = re.exec(str)) !== null) {
-      if (m.index > last) {
-        parent.appendChild(document.createTextNode(str.slice(last, m.index)));
-      }
-      if (m[1]) {
-        parent.appendChild(document.createTextNode("*"));
-      } else if (m[2] !== undefined) {
-        parent.appendChild(createExternalLink(m[3], m[2]));
-      } else if (m[4] !== undefined) {
-        parent.appendChild(createExternalLink(m[4], m[4]));
-      } else if (m[5] !== undefined) {
-        var strong = document.createElement("strong");
-        strong.textContent = m[5];
-        parent.appendChild(strong);
-      } else if (m[6] !== undefined) {
-        var em = document.createElement("em");
-        em.textContent = m[6];
-        parent.appendChild(em);
-      }
-      last = re.lastIndex;
+    var curDepth = depth || 0;
+    var insideLink = Boolean(inLink);
+    if (curDepth > 6) {
+      parent.appendChild(document.createTextNode(str));
+      return;
     }
-    if (last < str.length) {
-      parent.appendChild(document.createTextNode(str.slice(last)));
+
+    var buf = "";
+    function flushBuf() {
+      if (buf) {
+        parent.appendChild(document.createTextNode(buf));
+        buf = "";
+      }
     }
+
+    var i = 0;
+    while (i < str.length) {
+      var ch = str.charAt(i);
+      if (ch === "\\" && str.charAt(i + 1) === "*") {
+        buf += "*";
+        i += 2;
+        continue;
+      }
+      if (ch === "`") {
+        var tickEnd = str.indexOf("`", i + 1);
+        var nlIdx = str.indexOf("\n", i + 1);
+        if (tickEnd > i + 1 && (nlIdx < 0 || tickEnd < nlIdx)) {
+          flushBuf();
+          parent.appendChild(createEl("code", "inline-code", str.slice(i + 1, tickEnd)));
+          i = tickEnd + 1;
+          continue;
+        }
+      }
+      if (ch === "*" && str.charAt(i + 1) === "*") {
+        var boldEnd = findInlineClosing(str, i + 2, "**");
+        if (boldEnd > i + 2) {
+          flushBuf();
+          var strong = document.createElement("strong");
+          appendRich(strong, str.slice(i + 2, boldEnd), curDepth + 1, insideLink);
+          parent.appendChild(strong);
+          i = boldEnd + 2;
+          continue;
+        }
+      }
+      if (ch === "*" && str.charAt(i + 1) !== "*" && str.charAt(i + 1) && !/\s/.test(str.charAt(i + 1))) {
+        var emEnd = findInlineClosing(str, i + 1, "*");
+        if (emEnd > i + 1) {
+          flushBuf();
+          var em = document.createElement("em");
+          appendRich(em, str.slice(i + 1, emEnd), curDepth + 1, insideLink);
+          parent.appendChild(em);
+          i = emEnd + 1;
+          continue;
+        }
+      }
+      if (ch === "[" && !insideLink) {
+        var rb = findMatchingBracket(str, i);
+        if (rb > i + 1 && str.charAt(rb + 1) === "(") {
+          var rp = findMatchingParenUrl(str, rb + 1);
+          if (rp > rb + 1) {
+            var label = str.slice(i + 1, rb);
+            var urlRaw = str.slice(rb + 2, rp);
+            var safe = safeHref(urlRaw);
+            if (safe) {
+              flushBuf();
+              var a = document.createElement("a");
+              a.href = safe;
+              a.target = "_blank";
+              a.rel = "noopener noreferrer";
+              appendRich(a, label, curDepth + 1, true);
+              parent.appendChild(a);
+              i = rp + 1;
+              continue;
+            }
+          }
+        }
+      }
+      if (ch === "h" && !insideLink) {
+        var bare = scanBareUrl(str, i);
+        if (bare) {
+          var safeBare = safeHref(bare);
+          if (safeBare) {
+            flushBuf();
+            parent.appendChild(createExternalLink(safeBare, bare));
+            i += bare.length;
+            continue;
+          }
+        }
+      }
+      buf += ch;
+      i += 1;
+    }
+    flushBuf();
+  }
+
+  function splitTableRow(line) {
+    var s = String(line || "").trim();
+    if (s.indexOf("|") < 0) return null;
+    if (s.charAt(0) === "|") s = s.slice(1);
+    if (s.length > 0 && s.charAt(s.length - 1) === "|" && s.charAt(s.length - 2) !== "\\") {
+      s = s.slice(0, -1);
+    }
+    var cells = [];
+    var cur = "";
+    for (var i = 0; i < s.length; i++) {
+      var ch = s.charAt(i);
+      if (ch === "\\" && s.charAt(i + 1) === "|") {
+        cur += "|";
+        i++;
+      } else if (ch === "|") {
+        cells.push(cur.trim());
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    cells.push(cur.trim());
+    return cells.length >= 2 ? cells : null;
+  }
+
+  function parseTableAlignments(sepLine, expectedCols) {
+    var cells = splitTableRow(sepLine);
+    if (!cells || cells.length !== expectedCols) return null;
+    var aligns = [];
+    for (var i = 0; i < cells.length; i++) {
+      var c = cells[i].replace(/\s+/g, "");
+      if (!/^:?-{3,}:?$/.test(c)) return null;
+      var leftColon = c.charAt(0) === ":";
+      var rightColon = c.charAt(c.length - 1) === ":";
+      if (leftColon && rightColon) aligns.push("center");
+      else if (rightColon) aligns.push("right");
+      else aligns.push("");
+    }
+    return aligns;
+  }
+
+  function buildTableElement(headerCells, aligns, bodyRows) {
+    var wrap = createEl("div", "md-table-wrap");
+    var table = createEl("table", "md-table");
+    var thead = document.createElement("thead");
+    var headTr = document.createElement("tr");
+    headerCells.forEach(function (cellText, colIdx) {
+      var th = document.createElement("th");
+      if (aligns[colIdx]) th.style.textAlign = aligns[colIdx];
+      appendRich(th, cellText);
+      headTr.appendChild(th);
+    });
+    thead.appendChild(headTr);
+    table.appendChild(thead);
+
+    if (bodyRows.length) {
+      var tbody = document.createElement("tbody");
+      bodyRows.forEach(function (rowCells) {
+        var tr = document.createElement("tr");
+        for (var colIdx = 0; colIdx < headerCells.length; colIdx++) {
+          var td = document.createElement("td");
+          if (aligns[colIdx]) td.style.textAlign = aligns[colIdx];
+          appendRich(td, colIdx < rowCells.length ? rowCells[colIdx] : "");
+          tr.appendChild(td);
+        }
+        tbody.appendChild(tr);
+      });
+      table.appendChild(tbody);
+    }
+    wrap.appendChild(table);
+    return wrap;
   }
 
   function renderBlock(text, mbMode) {
@@ -87,7 +327,29 @@
     else if (mbMode === "none") cls += " mb-none";
     var wrap = createEl("div", cls);
     var lines = String(text || "").split("\n");
-    lines.forEach(function (line) {
+    var idx = 0;
+    while (idx < lines.length) {
+      if (idx + 1 < lines.length) {
+        var hdrCells = splitTableRow(lines[idx]);
+        if (hdrCells) {
+          var aligns = parseTableAlignments(lines[idx + 1], hdrCells.length);
+          if (aligns) {
+            var bodyRows = [];
+            idx += 2;
+            while (idx < lines.length) {
+              var trimmedRow = lines[idx].trim();
+              if (!trimmedRow || /^[-*] /.test(trimmedRow)) break;
+              var rowCells = splitTableRow(lines[idx]);
+              if (!rowCells) break;
+              bodyRows.push(rowCells);
+              idx++;
+            }
+            wrap.appendChild(buildTableElement(hdrCells, aligns, bodyRows));
+            continue;
+          }
+        }
+      }
+      var line = lines[idx];
       var m = /^(\s*)[-*] (.*)$/.exec(line);
       if (m) {
         var row = createEl("div", m[1].length >= 2 ? "bullet-row nested" : "bullet-row");
@@ -101,7 +363,8 @@
         appendRich(div, line);
         wrap.appendChild(div);
       }
-    });
+      idx++;
+    }
     return wrap;
   }
 
