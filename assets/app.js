@@ -7,6 +7,7 @@
     days: [],
     selectedDate: "",
     activeTab: "",
+    activeAinewsIdx: 0,
     expandAllEn: false,
     theme: "auto", // "auto" | "light" | "dark"
   };
@@ -279,7 +280,7 @@
     var aligns = [];
     for (var i = 0; i < cells.length; i++) {
       var c = cells[i].replace(/\s+/g, "");
-      if (!/^:?-{3,}:?$/.test(c)) return null;
+      if (!/^:?-{1,}:?$/.test(c)) return null;
       var leftColon = c.charAt(0) === ":";
       var rightColon = c.charAt(c.length - 1) === ":";
       if (leftColon && rightColon) aligns.push("center");
@@ -321,6 +322,35 @@
     return wrap;
   }
 
+  function matchFenceStart(line) {
+    var m = /^\s{0,3}(`{3,}|~{3,})([^\n]*)$/.exec(String(line || ""));
+    if (!m) return null;
+    var marker = m[1];
+    var info = (m[2] || "").trim();
+    if (marker.charAt(0) === "`" && info.indexOf("`") >= 0) return null;
+    var lang = info ? info.split(/\s+/)[0] : "";
+    return { ch: marker.charAt(0), len: marker.length, lang: lang };
+  }
+
+  function isFenceClose(line, fence) {
+    var re = new RegExp("^\\s{0,3}" + (fence.ch === "`" ? "`" : "~") + "{" + fence.len + ",}\\s*$");
+    return re.test(String(line || ""));
+  }
+
+  function buildCodeBlockElement(lang, codeLines) {
+    var wrap = createEl("div", "md-code-wrap");
+    if (lang) {
+      var head = createEl("div", "md-code-head");
+      head.appendChild(createEl("span", "md-code-lang", lang));
+      wrap.appendChild(head);
+    }
+    var pre = createEl("pre", "md-code-pre");
+    var code = createEl("code", "md-code-block", codeLines.join("\n"));
+    pre.appendChild(code);
+    wrap.appendChild(pre);
+    return wrap;
+  }
+
   function renderBlock(text, mbMode) {
     var cls = "text-block";
     if (mbMode === "tight") cls += " mb-tight";
@@ -328,9 +358,43 @@
     var wrap = createEl("div", cls);
     var lines = String(text || "").split("\n");
     var idx = 0;
+    var lastInlineTarget = null;
+    var firstListIndent = -1;
+    var hasRenderedContent = false;
+
     while (idx < lines.length) {
+      var line = lines[idx];
+
+      // 1) Fenced code block
+      var fence = matchFenceStart(line);
+      if (fence) {
+        var codeLines = [];
+        idx++;
+        while (idx < lines.length && !isFenceClose(lines[idx], fence)) {
+          codeLines.push(lines[idx]);
+          idx++;
+        }
+        if (idx < lines.length) idx++;
+        wrap.appendChild(buildCodeBlockElement(fence.lang, codeLines));
+        lastInlineTarget = null;
+        hasRenderedContent = true;
+        continue;
+      }
+
+      // 2) Blank line -> paragraph gap only between non-empty siblings
+      if (!line.trim()) {
+        var look = idx + 1;
+        while (look < lines.length && !lines[look].trim()) look++;
+        if (hasRenderedContent && look < lines.length) {
+          wrap.appendChild(createEl("div", "para-gap"));
+        }
+        idx = look;
+        continue;
+      }
+
+      // 3) Markdown table
       if (idx + 1 < lines.length) {
-        var hdrCells = splitTableRow(lines[idx]);
+        var hdrCells = splitTableRow(line);
         if (hdrCells) {
           var aligns = parseTableAlignments(lines[idx + 1], hdrCells.length);
           if (aligns) {
@@ -338,33 +402,49 @@
             idx += 2;
             while (idx < lines.length) {
               var trimmedRow = lines[idx].trim();
-              if (!trimmedRow || /^[-*] /.test(trimmedRow)) break;
+              if (!trimmedRow || /^[-*+] /.test(trimmedRow) || matchFenceStart(lines[idx])) break;
               var rowCells = splitTableRow(lines[idx]);
               if (!rowCells) break;
               bodyRows.push(rowCells);
               idx++;
             }
             wrap.appendChild(buildTableElement(hdrCells, aligns, bodyRows));
+            lastInlineTarget = null;
+            hasRenderedContent = true;
             continue;
           }
         }
       }
-      var line = lines[idx];
-      var m = /^(\s*)[-*] (.*)$/.exec(line);
-      if (m) {
-        var row = createEl("div", m[1].length >= 2 ? "bullet-row nested" : "bullet-row");
-        row.appendChild(createEl("span", "bullet-dot", "•"));
+
+      // 4) Unordered or ordered list item with multi-level indentation
+      var ulMatch = /^(\s*)[-*+] (.*)$/.exec(line);
+      var olMatch = !ulMatch ? /^(\s*)(\d+)\.\s+(.*)$/.exec(line) : null;
+      if (ulMatch || olMatch) {
+        var leadWs = (ulMatch ? ulMatch[1] : olMatch[1]).replace(/\t/g, "  ");
+        var lvl = Math.min(3, Math.floor(leadWs.length / 2));
+        if (firstListIndent < 0) firstListIndent = lvl;
+        var rowCls = "bullet-row lvl-" + lvl + (lvl > 0 ? " nested" : "") + (olMatch ? " ordered" : "");
+        var row = createEl("div", rowCls);
+        var marker = olMatch ? olMatch[2] + "." : (lvl === 0 ? "•" : (lvl === 1 ? "◦" : (lvl === 2 ? "–" : "·")));
+        row.appendChild(createEl("span", "bullet-dot", marker));
         var body = createEl("span", "bullet-body");
-        appendRich(body, m[2]);
+        appendRich(body, ulMatch ? ulMatch[2] : olMatch[3]);
         row.appendChild(body);
         wrap.appendChild(row);
+        lastInlineTarget = body;
+        hasRenderedContent = true;
       } else {
         var div = document.createElement("div");
         appendRich(div, line);
         wrap.appendChild(div);
+        lastInlineTarget = div;
+        hasRenderedContent = true;
       }
       idx++;
     }
+
+    wrap._lastInlineTarget = lastInlineTarget;
+    wrap._firstListIndent = firstListIndent;
     return wrap;
   }
 
@@ -614,84 +694,593 @@
     return wrap;
   }
 
+  function cleanAinewsTitle(raw) {
+    var s = String(raw || "").trim();
+    s = s.replace(/^📰\s*/, "");
+    s = s.replace(/^AINews\s*(?:[·|｜—:-]\s*)?/i, "");
+    s = s.replace(/^\[AINews\]\s*(?:[·|｜—:-]\s*)?/i, "");
+    s = s.replace(/\s{2,}/g, " ").trim();
+    return s || String(raw || "").trim();
+  }
+
+  function countCjkChars(str) {
+    var m = String(str || "").match(/[\u4e00-\u9fff]/g);
+    return m ? m.length : 0;
+  }
+
+  function countLatinWords(str) {
+    var m = String(str || "").match(/[A-Za-z][A-Za-z0-9'-]*/g);
+    return m ? m.length : 0;
+  }
+
+  function normalizeBilingualNumbering(zhText, enText) {
+    var zh = zhText.trim();
+    var en = enText.trim();
+    var mZh = /^(\d+\.\s+)(.+)$/.exec(zh);
+    var mEn = /^(\d+\.\s+)(.+)$/.exec(en);
+    if (mZh && mEn && mZh[1].trim() === mEn[1].trim()) {
+      en = mEn[2].trim();
+    } else if (!mZh && mEn) {
+      zh = mEn[1] + zh;
+      en = mEn[2].trim();
+    }
+    return { main: zh, sub: en };
+  }
+
+  var BILINGUAL_SINGLE_WORD_SECTIONS =
+    /^(?:context|industry|summary|highlights|overview|background|recap|benchmarks?|specs?|pricing|safety|evals?|reviews?|takeaways?|introduction|conclusion|appendix|links|resources)$/i;
+  var BILINGUAL_TWO_WORD_SECTION_TERMS =
+    /\b(?:recap|summary|evals?|reviews?|benchmarks?|specs?|claims|news|updates?|releases?|signals?|roundup|threads?|highlights?|pricing|safety|agents?|models?|debates?|fallout|reactions?|launches?|notes?|analysis|report|guide|tweets|criticism|pushback|skepticism|concerns|limitations|caveats|risks|issues|policy|politics|governance|adoption|tooling|hardware|research|papers|ecosystem|community)\b/i;
+
+  function isBilingualEnglishSide(rawEn) {
+    var s = String(rawEn || "").trim();
+    if (!s || countCjkChars(s) > 0) return false;
+    var clean = s.replace(/^\d+\.\s+/, "").trim();
+    if (!clean) return false;
+    // Allow explicit single-word generic section headings (e.g. "Context", "Overview")
+    if (BILINGUAL_SINGLE_WORD_SECTIONS.test(clean)) return true;
+    // Reject bare subreddit paths like "r/LocalLLaMA" or "/r/LocalLLaMA"
+    if (/^\/?r\/[A-Za-z0-9_+-]+$/i.test(clean)) return false;
+    var alphaWords = clean.match(/[A-Za-z]{2,}/g) || [];
+    if (alphaWords.length >= 3) return true;
+    if (alphaWords.length === 2 && BILINGUAL_TWO_WORD_SECTION_TERMS.test(clean)) return true;
+    return false;
+  }
+
+  function parseBilingualHeading(raw) {
+    var text = String(raw || "").trim();
+    if (!text) return { main: "", sub: "" };
+
+    // 1) Pipe delimiter: "EN｜ZH" or "EN | ZH" (or reversed)
+    var pipeParts = text.indexOf("｜") >= 0 ? text.split("｜") : (text.indexOf(" | ") >= 0 ? text.split(" | ") : null);
+    if (pipeParts && pipeParts.length === 2) {
+      var p0 = pipeParts[0].trim();
+      var p1 = pipeParts[1].trim();
+      if (isBilingualEnglishSide(p0) && countCjkChars(p1) >= 2) {
+        return normalizeBilingualNumbering(p1, p0);
+      }
+      if (isBilingualEnglishSide(p1) && countCjkChars(p0) >= 2) {
+        return normalizeBilingualNumbering(p0, p1);
+      }
+    }
+
+    // 2) Middle dot delimiter: "EN · ZH" (or reversed)
+    if (text.indexOf(" · ") >= 0) {
+      var dotIdx = -1;
+      var pos = text.indexOf(" · ");
+      while (pos >= 0) {
+        var left = text.slice(0, pos).trim();
+        var right = text.slice(pos + 3).trim();
+        if (
+          (isBilingualEnglishSide(left) && countCjkChars(right) >= 2) ||
+          (isBilingualEnglishSide(right) && countCjkChars(left) >= 2)
+        ) {
+          dotIdx = pos;
+          break;
+        }
+        pos = text.indexOf(" · ", pos + 3);
+      }
+      if (dotIdx >= 0) {
+        var dLeft = text.slice(0, dotIdx).trim();
+        var dRight = text.slice(dotIdx + 3).trim();
+        if (isBilingualEnglishSide(dLeft)) {
+          return normalizeBilingualNumbering(dRight, dLeft);
+        }
+        return normalizeBilingualNumbering(dLeft, dRight);
+      }
+    }
+
+    // 3) Trailing parenthetical full English subtitle: "ZH (EN)" or "ZH（EN）"
+    var parenMatch = /^(.+?)\s*[(（]([A-Za-z0-9][^()（）]{6,})[)）]\s*$/.exec(text);
+    if (parenMatch) {
+      var zhPart = parenMatch[1].trim();
+      var enPart = parenMatch[2].trim();
+      if (countCjkChars(zhPart) >= 3 && countCjkChars(enPart) === 0 && countLatinWords(enPart) >= 3) {
+        return normalizeBilingualNumbering(zhPart, enPart);
+      }
+    }
+
+    return { main: text, sub: "" };
+  }
+
+  function extractMarkdownLinks(str) {
+    var s = String(str || "").trim();
+    if (!s) return [];
+    var out = [];
+    var i = 0;
+    while (i < s.length) {
+      if (s.charAt(i) === "[") {
+        var rb = findMatchingBracket(s, i);
+        if (rb > i + 1 && s.charAt(rb + 1) === "(") {
+          var rp = findMatchingParenUrl(s, rb + 1);
+          if (rp > rb + 1) {
+            var safe = safeHref(s.slice(rb + 2, rp));
+            if (safe) {
+              out.push({ label: s.slice(i + 1, rb).trim(), url: safe });
+              i = rp + 1;
+              continue;
+            }
+          }
+        }
+      }
+      i++;
+    }
+    return out;
+  }
+
+  function isPureLinkText(str) {
+    var s = String(str || "").trim();
+    if (!s) return false;
+    var stripped = s.replace(/\[[^\]]+\]\([^)]+\)/g, "").replace(/\s*·\s*/g, "").trim();
+    return stripped === "" && extractMarkdownLinks(s).length > 0;
+  }
+
+  function isRedundantEnForSrc(en, src) {
+    if (!en || !en.trim()) return true;
+    if (!isPureLinkText(en)) return false;
+    var enLinks = extractMarkdownLinks(en);
+    var srcLinks = extractMarkdownLinks(src);
+    if (!enLinks.length || !srcLinks.length) return false;
+    var srcSet = {};
+    srcLinks.forEach(function (lk) {
+      srcSet[lk.url] = true;
+    });
+    return enLinks.every(function (lk) {
+      return Boolean(srcSet[lk.url]);
+    });
+  }
+
+  function formatSubtleEmbedLabel(rawLabel, url) {
+    var clean = String(rawLabel || "").trim();
+    var host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch (_e) {
+      host = "";
+    }
+    var isX = host === "x.com" || host.endsWith(".x.com") || host === "twitter.com" || host.endsWith(".twitter.com");
+    var isYt = host.indexOf("youtube.com") >= 0 || host === "youtu.be";
+    if (isX && (!clean || /^(?:在\s*X\s*上查看(?:原帖|该帖|此帖)?|X\s*嵌入帖|View\s+post\s+on\s+X)\s*↗?$/i.test(clean))) {
+      return "原帖 ↗";
+    }
+    if (isYt && (!clean || /^(?:观看视频|视频|YouTube\s*视频|Watch(?:\s+(?:video|on\s+YouTube))?)\s*↗?$/i.test(clean))) {
+      return "视频 ↗";
+    }
+    if (!clean) return "查看 ↗";
+    return clean.slice(-1) === "↗" ? clean : clean + " ↗";
+  }
+
+  function createEmbedLink(label, url, isInline) {
+    var safe = safeHref(url);
+    var shortText = formatSubtleEmbedLabel(label, safe || url || "");
+    if (!safe) return createEl("span", "ainews-embed-link", shortText);
+    var a = document.createElement("a");
+    a.className = isInline ? "ainews-embed-link is-inline" : "ainews-embed-link";
+    a.href = safe;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    a.title = String(label || shortText).trim();
+    a.textContent = shortText;
+    return a;
+  }
+
+  function createAinewsEnToggle(en, indentLevel) {
+    var isOpen = Boolean(state.expandAllEn);
+    var btn = createEl("button", "en-micro-btn", "EN");
+    btn.type = "button";
+    btn.setAttribute("aria-label", "展开或收起英文原文");
+
+    var boxCls = "ainews-en-box";
+    if (typeof indentLevel === "number" && indentLevel >= 0) {
+      boxCls += " indent-" + Math.min(3, indentLevel + 1);
+    }
+    var box = createEl("div", boxCls);
+    box.lang = "en";
+    box.appendChild(renderBlock(en, "none"));
+
+    function syncVisual() {
+      btn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      btn.title = isOpen ? "收起英文原文" : "查看英文原文";
+      if (isOpen) {
+        btn.classList.add("open");
+        box.hidden = false;
+      } else {
+        btn.classList.remove("open");
+        box.hidden = true;
+      }
+    }
+
+    btn.addEventListener("click", function () {
+      isOpen = !isOpen;
+      syncVisual();
+    });
+
+    btn._setEnOpen = function (nextOpen) {
+      isOpen = Boolean(nextOpen);
+      syncVisual();
+    };
+    btn.dataset.enToggle = "1";
+    syncVisual();
+    return { btn: btn, box: box };
+  }
+
+  function isPureEmbedItem(it) {
+    if (!it) return false;
+    var imgs = it.img || [];
+    return !it.zh && !imgs.length && Boolean(it.src) && isPureLinkText(it.src) && isRedundantEnForSrc(it.en, it.src);
+  }
+
   function renderNewsItem(it) {
     var item = createEl("div", "news-item");
     var imgs = it.img || [];
-    var hasAfter = imgs.length > 0 || Boolean(it.src) || Boolean(it.en);
-    if (it.zh) {
-      item.appendChild(renderBlock(it.zh, hasAfter ? "tight" : "none"));
+
+    if (isPureEmbedItem(it)) {
+      var links = extractMarkdownLinks(it.src);
+      var group = createEl("div", "ainews-embed-group");
+      links.forEach(function (lk) {
+        group.appendChild(createEmbedLink(lk.label, lk.url, false));
+      });
+      item.appendChild(group);
+      return item;
     }
+
+    var blockEl = null;
+    var indentLevel = -1;
+    if (it.zh) {
+      blockEl = renderBlock(it.zh, "none");
+      indentLevel = typeof blockEl._firstListIndent === "number" ? blockEl._firstListIndent : -1;
+      if (indentLevel > 0) {
+        item.classList.add("is-nested");
+      }
+      item.appendChild(blockEl);
+    }
+
+    var toggle = it.en ? createAinewsEnToggle(it.en, indentLevel) : null;
+    var enBoxPlaced = false;
+    var placedEnBtn = null;
+    if (toggle && blockEl && blockEl._lastInlineTarget) {
+      placedEnBtn = toggle.btn;
+      blockEl._lastInlineTarget.appendChild(toggle.btn);
+      // Place EN box right under text block (before images) so expanded EN stays in view
+      item.appendChild(toggle.box);
+      enBoxPlaced = true;
+    }
+
     imgs.forEach(function (im) {
       var safeSrc = safeHref(im && im.src);
       if (!safeSrc) return;
-      var imgWrap = createEl("div", "news-img-wrap");
+      var imgWrap = createEl("figure", "news-img-wrap");
       var img = document.createElement("img");
       img.className = "news-img";
       img.src = safeSrc;
-      img.alt = (im && im.alt) || "配图";
+      var altText = (im && im.alt ? String(im.alt).trim() : "") || "配图";
+      img.alt = altText;
       img.loading = "lazy";
       img.decoding = "async";
       img.referrerPolicy = "no-referrer";
       imgWrap.appendChild(img);
+      if (altText && altText !== "图" && altText !== "配图") {
+        imgWrap.appendChild(createEl("figcaption", "news-img-caption", altText));
+      }
       item.appendChild(imgWrap);
     });
-    if (it.en) {
-      item.appendChild(createEnToggle(it.en, { compact: true, prefixText: it.src || "" }));
-    } else if (it.src) {
-      var srcDiv = createEl("div", "news-src-only");
-      appendRich(srcDiv, it.src);
-      item.appendChild(srcDiv);
+
+    var srcEl = null;
+    var inlineTarget = blockEl && blockEl._lastInlineTarget && !imgs.length ? blockEl._lastInlineTarget : null;
+    if (it.src) {
+      if (isPureLinkText(it.src)) {
+        var srcLinks = extractMarkdownLinks(it.src);
+        if (inlineTarget) {
+          srcLinks.forEach(function (lk) {
+            var linkEl = createEmbedLink(lk.label, lk.url, true);
+            if (placedEnBtn && placedEnBtn.parentNode === inlineTarget && typeof inlineTarget.insertBefore === "function") {
+              inlineTarget.insertBefore(linkEl, placedEnBtn);
+            } else {
+              inlineTarget.appendChild(linkEl);
+            }
+          });
+        } else {
+          srcEl = createEl("div", "ainews-embed-group");
+          srcLinks.forEach(function (lk) {
+            srcEl.appendChild(createEmbedLink(lk.label, lk.url, false));
+          });
+          item.appendChild(srcEl);
+        }
+      } else {
+        srcEl = createEl("div", "news-src-only");
+        appendRich(srcEl, it.src);
+        item.appendChild(srcEl);
+      }
     }
+
+    if (toggle && !enBoxPlaced) {
+      placedEnBtn = toggle.btn;
+      if (srcEl && srcEl.className === "news-src-only") {
+        srcEl.appendChild(toggle.btn);
+      } else {
+        var tail = createEl("div", "ainews-en-tail");
+        tail.appendChild(toggle.btn);
+        item.appendChild(tail);
+      }
+      item.appendChild(toggle.box);
+    }
+
+    item._inlineTarget = inlineTarget;
+    item._enBtn = placedEnBtn;
     return item;
+  }
+
+  function extractPseudoSubheading(it) {
+    if (!it || it.src || (it.img && it.img.length) || !it.zh) return null;
+    var s = String(it.zh).trim();
+    if (!s || s.indexOf("\n") >= 0) return null;
+    if (/^([-*+]|\d+\.|`{3}|~{3}|\|)/.test(s)) return null;
+    if (s.slice(0, 2) !== "**" || s.slice(-2) !== "**" || s.length <= 4) return null;
+    var inner = s.slice(2, -2).trim();
+    if (!inner || inner.indexOf("**") >= 0) return null;
+    if (inner.length < 2 || inner.length > 64) return null;
+    if (/[。！？.!?]$/.test(inner)) return null;
+    return inner;
+  }
+
+  function splitPseudoHeadings(items) {
+    var list = items || [];
+    var groups = [];
+    var cur = null;
+    for (var i = 0; i < list.length; i++) {
+      var it = list[i];
+      var pseudo = extractPseudoSubheading(it);
+      // Only promote to card heading when followed by at least one real non-heading content item
+      var hasFollowingContent = false;
+      if (pseudo && i + 1 < list.length && !extractPseudoSubheading(list[i + 1])) {
+        hasFollowingContent = true;
+      }
+      if (pseudo && hasFollowingContent) {
+        cur = { heading: pseudo, headingEn: it.en || "", items: [] };
+        groups.push(cur);
+      } else {
+        if (!cur) {
+          cur = { heading: "", headingEn: "", items: [] };
+          groups.push(cur);
+        }
+        cur.items.push(it);
+      }
+    }
+    return groups.filter(function (g) {
+      return g.heading || g.items.length;
+    });
+  }
+
+  function appendItemsContainer(parent, items, isLead) {
+    var listWrap = isLead ? parent : createEl("div", "ainews-items-list");
+    var idx = 0;
+    var arr = items || [];
+    var lastRendered = null;
+    while (idx < arr.length) {
+      if (isPureEmbedItem(arr[idx])) {
+        var batchLinks = [];
+        while (idx < arr.length && isPureEmbedItem(arr[idx])) {
+          extractMarkdownLinks(arr[idx].src).forEach(function (lk) {
+            batchLinks.push(lk);
+          });
+          idx++;
+        }
+        // Merge subtle link inline into the preceding text paragraph when available
+        if (lastRendered && lastRendered._inlineTarget && batchLinks.length === 1) {
+          var inlineLink = createEmbedLink(batchLinks[0].label, batchLinks[0].url, true);
+          var target = lastRendered._inlineTarget;
+          if (lastRendered._enBtn && lastRendered._enBtn.parentNode === target && typeof target.insertBefore === "function") {
+            target.insertBefore(inlineLink, lastRendered._enBtn);
+          } else {
+            target.appendChild(inlineLink);
+          }
+          lastRendered = null;
+          continue;
+        }
+        var embedGroup = createEl("div", "ainews-embed-group");
+        batchLinks.forEach(function (lk) {
+          embedGroup.appendChild(createEmbedLink(lk.label, lk.url, false));
+        });
+        listWrap.appendChild(embedGroup);
+        lastRendered = null;
+        continue;
+      }
+      var itemEl = renderNewsItem(arr[idx]);
+      listWrap.appendChild(itemEl);
+      lastRendered = itemEl;
+      idx++;
+    }
+    if (!isLead) parent.appendChild(listWrap);
+  }
+
+  function buildTopicCard(titleRaw, titleEn, items, isSubcard, isFirst) {
+    var cls = isSubcard ? "ainews-subcard" : "ainews-card";
+    if (isFirst) cls += " first";
+    var card = createEl("div", cls);
+    if (titleRaw) {
+      var parsed = parseBilingualHeading(titleRaw);
+      var head = createEl("div", "ainews-card-head");
+      var hEl = createEl("h4", "ainews-card-title");
+      appendRich(hEl, parsed.main);
+      var enToggle = null;
+      if (titleEn) {
+        enToggle = createAinewsEnToggle(titleEn, -1);
+        hEl.appendChild(enToggle.btn);
+      }
+      head.appendChild(hEl);
+      if (parsed.sub) {
+        var subEl = createEl("div", "ainews-card-sub", parsed.sub);
+        subEl.title = parsed.sub;
+        head.appendChild(subEl);
+      }
+      if (enToggle) {
+        head.appendChild(enToggle.box);
+      }
+      card.appendChild(head);
+    }
+    if (items && items.length) {
+      appendItemsContainer(card, items, false);
+    }
+    return card;
   }
 
   function renderTopicBlock(blk, isFirst) {
     var isH5 = blk.lvl === 5;
-    var cls = "topic-block";
-    if (blk.h) cls += isH5 ? " h5" : " h4";
-    if (isFirst) cls += " first";
-    var wrap = createEl("div", cls);
     if (blk.h) {
-      wrap.appendChild(createEl("div", isH5 ? "topic-h5-title" : "topic-h4-title", blk.h));
+      return [buildTopicCard(blk.h, "", blk.items || [], isH5, isFirst)];
     }
-    (blk.items || []).forEach(function (it) {
-      wrap.appendChild(renderNewsItem(it));
+    var splits = splitPseudoHeadings(blk.items || []);
+    return splits.map(function (sp, idx) {
+      return buildTopicCard(sp.heading, sp.headingEn, sp.items, false, isFirst && idx === 0);
     });
-    return wrap;
   }
 
-  function renderIssueSection(heading, issue) {
-    var wrap = document.createElement("section");
-    wrap.appendChild(createEl("h2", "sec-h2", heading || issue.title || ""));
-    var meta = createEl("div", "issue-meta");
-    if (issue.url) {
-      meta.appendChild(createExternalLink(issue.url, "原文链接"));
-      if (issue.meta) {
-        meta.appendChild(document.createTextNode(" · "));
-        appendRich(meta, issue.meta);
-      }
-    } else if (issue.meta) {
-      appendRich(meta, issue.meta);
-    }
-    wrap.appendChild(meta);
+  function renderIssueSection(heading, issue, opts) {
+    var onToggleAllEn = opts && opts.onToggleAllEn;
+    var wrap = createEl("article", "ainews-article");
 
-    (issue.lead || []).forEach(function (it) {
-      wrap.appendChild(renderNewsItem(it));
+    /* Editorial hero header */
+    var hero = createEl("header", "ainews-hero");
+    var cleanTitle = cleanAinewsTitle(issue.title || heading || "");
+    hero.appendChild(createEl("h2", "ainews-title", cleanTitle));
+
+    var metaRow = createEl("div", "ainews-hero-meta");
+    var leftMeta = createEl("div", "ainews-hero-left");
+    if (issue.meta) {
+      var timeEl = createEl("span", "ainews-meta-time");
+      appendRich(timeEl, issue.meta);
+      leftMeta.appendChild(timeEl);
+    }
+    if (issue.url) {
+      leftMeta.appendChild(createExternalLink(issue.url, "阅读原文 ↗", "ainews-origin-btn"));
+    }
+    if (leftMeta.childNodes.length) {
+      metaRow.appendChild(leftMeta);
+    }
+
+    if (typeof onToggleAllEn === "function") {
+      var issueEnBtn = createEl("button", state.expandAllEn ? "ainews-en-all-btn active" : "ainews-en-all-btn");
+      issueEnBtn.type = "button";
+      issueEnBtn.dataset.enAllSync = "1";
+      issueEnBtn.textContent = state.expandAllEn ? "收起原文" : "展开全部原文";
+      issueEnBtn.addEventListener("click", onToggleAllEn);
+      metaRow.appendChild(issueEnBtn);
+    }
+    if (metaRow.childNodes.length) {
+      hero.appendChild(metaRow);
+    }
+    wrap.appendChild(hero);
+
+    /* Section quick-jump TOC when >= 2 named H3 groups exist */
+    var rawSecs = issue.secs || [];
+    var tocEntries = [];
+    rawSecs.forEach(function (grp, idx) {
+      if (grp && grp.h && String(grp.h).trim()) {
+        var parsed = parseBilingualHeading(grp.h);
+        tocEntries.push({
+          idx: idx,
+          anchorId: "ainews-sec-" + idx,
+          label: parsed.main || grp.h,
+          fullTitle: grp.h,
+        });
+      }
     });
-    (issue.secs || []).forEach(function (grp) {
-      var gEl = createEl("div", "ainews-group");
-      if (grp.h) gEl.appendChild(createEl("h3", "sec-h3", grp.h));
-      (grp.blocks || []).forEach(function (b, j) {
-        gEl.appendChild(renderTopicBlock(b, j === 0));
+
+    if (tocEntries.length >= 2) {
+      var tocNav = createEl("nav", "ainews-toc");
+      tocNav.setAttribute("aria-label", "篇内章节目录");
+      tocNav.appendChild(createEl("span", "ainews-toc-label", "目录"));
+      var tocList = createEl("div", "ainews-toc-list");
+      tocEntries.forEach(function (entry) {
+        var tocBtn = createEl("button", "ainews-toc-item", entry.label);
+        tocBtn.type = "button";
+        tocBtn.title = entry.fullTitle;
+        tocBtn.addEventListener("click", function () {
+          var target = document.getElementById(entry.anchorId);
+          if (target && target.scrollIntoView) {
+            target.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        });
+        tocList.appendChild(tocBtn);
+      });
+      tocNav.appendChild(tocList);
+      wrap.appendChild(tocNav);
+    }
+
+    /* Editorial lead */
+    if (issue.lead && issue.lead.length) {
+      var leadBox = createEl("div", "ainews-lead");
+      appendItemsContainer(leadBox, issue.lead, true);
+      wrap.appendChild(leadBox);
+    }
+
+    /* H3 groups & topic cards */
+    rawSecs.forEach(function (grp, gIdx) {
+      var gEl = createEl("section", "ainews-group");
+      if (grp.h) {
+        gEl.id = "ainews-sec-" + gIdx;
+        var parsedGrp = parseBilingualHeading(grp.h);
+        var gHead = createEl("div", "ainews-group-head");
+        var gTitles = createEl("div", "ainews-group-titles");
+        var h3 = createEl("h3", "ainews-group-title");
+        appendRich(h3, parsedGrp.main);
+        gTitles.appendChild(h3);
+        if (parsedGrp.sub) {
+          var gSub = createEl("div", "ainews-group-sub", parsedGrp.sub);
+          gSub.title = parsedGrp.sub;
+          gTitles.appendChild(gSub);
+        }
+        gHead.appendChild(gTitles);
+        if (tocEntries.length >= 2) {
+          var backBtn = createEl("button", "ainews-back-top", "↑ 顶部");
+          backBtn.type = "button";
+          backBtn.title = "返回篇头与目录";
+          backBtn.addEventListener("click", function () {
+            if (hero && hero.scrollIntoView) {
+              hero.scrollIntoView({ behavior: "smooth", block: "start" });
+            }
+          });
+          gHead.appendChild(backBtn);
+        }
+        gEl.appendChild(gHead);
+      }
+
+      var cardIdx = 0;
+      (grp.blocks || []).forEach(function (b) {
+        var cards = renderTopicBlock(b, cardIdx === 0);
+        cards.forEach(function (c) {
+          gEl.appendChild(c);
+          cardIdx++;
+        });
       });
       wrap.appendChild(gEl);
     });
     return wrap;
   }
 
-  function renderSection(sec) {
-    if (sec.k === "r" && sec.R) return renderIssueSection(sec.h, sec.R);
-    if (sec.k === "n" && sec.N) return renderIssueSection(sec.h, sec.N);
+  function renderSection(sec, opts) {
+    if (sec.k === "r" && sec.R) return renderIssueSection(sec.h, sec.R, opts);
+    if (sec.k === "n" && sec.N) return renderIssueSection(sec.h, sec.N, opts);
     if (sec.k === "x" && sec.B) return renderXSection(sec);
 
     var wrap = document.createElement("section");
@@ -763,6 +1352,7 @@
     if (!dateStr) return;
     state.selectedDate = dateStr;
     state.activeTab = "";
+    state.activeAinewsIdx = 0;
     state.expandAllEn = false;
 
     if (!opts || opts.updateHash !== false) {
@@ -812,7 +1402,7 @@
       createEl(
         "div",
         "sidebar-meta",
-        state.days.length + " 天 · " + oldest + " 至 " + newest + " · 默认中文，点「英文原文 ▸」对照"
+        state.days.length + " 天 · " + oldest + " 至 " + newest + " · 默认中文，点「EN」或「英文原文」对照"
       )
     );
 
@@ -838,18 +1428,29 @@
     var enAllBtn = createEl("button", state.expandAllEn ? "tool-btn active" : "tool-btn");
     enAllBtn.type = "button";
     enAllBtn.textContent = state.expandAllEn ? "收起本页英文" : "展开本页英文";
-    enAllBtn.addEventListener("click", function () {
+
+    function toggleAllEnInMain() {
       state.expandAllEn = !state.expandAllEn;
       enAllBtn.textContent = state.expandAllEn ? "收起本页英文" : "展开本页英文";
       if (state.expandAllEn) enAllBtn.classList.add("active");
       else enAllBtn.classList.remove("active");
+
+      var syncBtns = main.querySelectorAll('[data-en-all-sync="1"]');
+      for (var sb = 0; sb < syncBtns.length; sb++) {
+        syncBtns[sb].textContent = state.expandAllEn ? "收起原文" : "展开全部原文";
+        if (state.expandAllEn) syncBtns[sb].classList.add("active");
+        else syncBtns[sb].classList.remove("active");
+      }
+
       var toggles = main.querySelectorAll('[data-en-toggle="1"]');
       for (var t = 0; t < toggles.length; t++) {
         if (typeof toggles[t]._setEnOpen === "function") {
           toggles[t]._setEnOpen(state.expandAllEn);
         }
       }
-    });
+    }
+
+    enAllBtn.addEventListener("click", toggleAllEnInMain);
     toolbar.appendChild(enAllBtn);
 
     var themeBtn = createEl("button", "tool-btn");
@@ -894,7 +1495,9 @@
         tBtn.setAttribute("role", "tab");
         tBtn.setAttribute("aria-selected", on ? "true" : "false");
         tBtn.addEventListener("click", function () {
+          if (state.activeTab === t.k) return;
           state.activeTab = t.k;
+          state.activeAinewsIdx = 0;
           state.expandAllEn = false;
           renderApp(false);
         });
@@ -904,45 +1507,127 @@
     }
 
     /* Active tab content */
-    if (active) {
+    var isMultiAinews = Boolean(active && active.k === "n" && active.items.length >= 2);
+    var curAinewsIdx = 0;
+    if (isMultiAinews) {
+      curAinewsIdx = state.activeAinewsIdx;
+      if (curAinewsIdx < 0 || curAinewsIdx >= active.items.length) {
+        curAinewsIdx = 0;
+        state.activeAinewsIdx = 0;
+      }
+
+      var switcher = createEl("div", "ainews-switcher");
+      switcher.setAttribute("role", "tablist");
+      switcher.setAttribute("aria-label", "当日 AINews 篇目切换");
+      switcher.appendChild(createEl("div", "ainews-switcher-meta", "当日共 " + active.items.length + " 篇 AINews，点按切换阅读"));
+
+      var swList = createEl("div", "ainews-switcher-list");
+      active.items.forEach(function (itemObj, aIdx) {
+        var issueTitle = cleanAinewsTitle((itemObj.s.N && itemObj.s.N.title) || itemObj.s.h || ("第 " + (aIdx + 1) + " 篇"));
+        var swBtn = createEl("button", aIdx === curAinewsIdx ? "ainews-switch-btn active" : "ainews-switch-btn");
+        swBtn.type = "button";
+        swBtn.setAttribute("role", "tab");
+        swBtn.setAttribute("aria-selected", aIdx === curAinewsIdx ? "true" : "false");
+        swBtn.title = issueTitle;
+        swBtn.appendChild(createEl("span", "ainews-switch-badge", aIdx < 9 ? "0" + (aIdx + 1) : String(aIdx + 1)));
+        swBtn.appendChild(createEl("span", "ainews-switch-title", issueTitle));
+        if (itemObj.add) {
+          swBtn.appendChild(createEl("span", "ainews-switch-tag", "增补"));
+        }
+        swBtn.addEventListener("click", function () {
+          if (state.activeAinewsIdx === aIdx) return;
+          state.activeAinewsIdx = aIdx;
+          state.expandAllEn = false;
+          renderApp(false);
+          var swEl = document.querySelector(".ainews-switcher") || document.querySelector(".tab-bar");
+          if (swEl && swEl.scrollIntoView) {
+            swEl.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        });
+        swList.appendChild(swBtn);
+      });
+      switcher.appendChild(swList);
+      main.appendChild(switcher);
+
+      var chosen = active.items[curAinewsIdx];
+      var singleHolder = document.createElement("div");
+      if (chosen.add) {
+        singleHolder.appendChild(renderHeader(chosen.p, true));
+      }
+      singleHolder.appendChild(renderSection(chosen.s, { onToggleAllEn: toggleAllEnInMain }));
+      main.appendChild(singleHolder);
+    } else if (active) {
       active.items.forEach(function (x, idx) {
         var holder = createEl("div", active.k === "r" && idx > 0 ? "tracking-sep" : "");
         if (x.add && (idx === 0 || active.items[idx - 1].p !== x.p)) {
           holder.appendChild(renderHeader(x.p, true));
         }
-        holder.appendChild(renderSection(x.s));
+        holder.appendChild(renderSection(x.s, { onToggleAllEn: toggleAllEnInMain }));
         main.appendChild(holder);
       });
     }
 
-    /* Bottom next tab / next day CTA */
+    /* Bottom next issue / next tab / next day CTA */
     var activeIdx = active ? tabs.indexOf(active) : -1;
     var nextTab = activeIdx >= 0 && activeIdx < tabs.length - 1 ? tabs[activeIdx + 1] : null;
+    var hasNextAinews = isMultiAinews && curAinewsIdx < active.items.length - 1;
+    var hasPrevAinews = isMultiAinews && curAinewsIdx > 0;
 
-    if (nextTab) {
+    if (hasNextAinews || hasPrevAinews || nextTab || nextDay) {
       var nb = createEl("div", "next-bar");
-      var nBtn = createEl("button", "next-btn", "继续阅读：" + nextTab.label + " →");
-      nBtn.type = "button";
-      nBtn.addEventListener("click", function () {
-        state.activeTab = nextTab.k;
-        state.expandAllEn = false;
-        renderApp(false);
-        var tb = document.querySelector(".tab-bar");
-        if (tb && tb.scrollIntoView) tb.scrollIntoView({ behavior: "smooth", block: "start" });
-      });
-      nb.appendChild(nBtn);
+      if (hasPrevAinews) {
+        var prevAIdx = curAinewsIdx - 1;
+        var prevBtn = createEl("button", "next-btn next-btn-secondary", "← 上一篇 AINews（第 " + (prevAIdx + 1) + "/" + active.items.length + " 篇）");
+        prevBtn.type = "button";
+        prevBtn.addEventListener("click", function () {
+          state.activeAinewsIdx = prevAIdx;
+          state.expandAllEn = false;
+          renderApp(false);
+          var swEl = document.querySelector(".ainews-switcher") || document.querySelector(".tab-bar");
+          if (swEl && swEl.scrollIntoView) swEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+        nb.appendChild(prevBtn);
+      }
+
+      if (hasNextAinews) {
+        var nextAIdx = curAinewsIdx + 1;
+        var nextObj = active.items[nextAIdx];
+        var nextIssueTitle = cleanAinewsTitle((nextObj.s.N && nextObj.s.N.title) || nextObj.s.h || "");
+        var shortNext = nextIssueTitle.length > 36 ? nextIssueTitle.slice(0, 35) + "…" : nextIssueTitle;
+        var nextAinewsLabel = "继续阅读：下一篇 AINews" + (shortNext ? " · " + shortNext : "") + " →";
+        var naBtn = createEl("button", "next-btn", nextAinewsLabel);
+        naBtn.type = "button";
+        naBtn.addEventListener("click", function () {
+          state.activeAinewsIdx = nextAIdx;
+          state.expandAllEn = false;
+          renderApp(false);
+          var swEl = document.querySelector(".ainews-switcher") || document.querySelector(".tab-bar");
+          if (swEl && swEl.scrollIntoView) swEl.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+        nb.appendChild(naBtn);
+      } else if (nextTab) {
+        var nBtn = createEl("button", "next-btn", "继续阅读：" + nextTab.label + " →");
+        nBtn.type = "button";
+        nBtn.addEventListener("click", function () {
+          state.activeTab = nextTab.k;
+          state.activeAinewsIdx = 0;
+          state.expandAllEn = false;
+          renderApp(false);
+          var tb = document.querySelector(".tab-bar");
+          if (tb && tb.scrollIntoView) tb.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+        nb.appendChild(nBtn);
+      } else if (nextDay) {
+        var segs = nextDay.d.split("-");
+        var nextLabel = segs.length === 3 ? segs[1] + "/" + segs[2] : nextDay.d;
+        var dBtn = createEl("button", "next-btn", "下一天：" + nextLabel + " →");
+        dBtn.type = "button";
+        dBtn.addEventListener("click", function () {
+          selectDay(nextDay.d, { updateHash: true, scrollTop: true });
+        });
+        nb.appendChild(dBtn);
+      }
       main.appendChild(nb);
-    } else if (nextDay) {
-      var segs = nextDay.d.split("-");
-      var nextLabel = segs.length === 3 ? segs[1] + "/" + segs[2] : nextDay.d;
-      var nb2 = createEl("div", "next-bar");
-      var dBtn = createEl("button", "next-btn", "下一天：" + nextLabel + " →");
-      dBtn.type = "button";
-      dBtn.addEventListener("click", function () {
-        selectDay(nextDay.d, { updateHash: true, scrollTop: true });
-      });
-      nb2.appendChild(dBtn);
-      main.appendChild(nb2);
     }
 
     /* Footer */
@@ -956,6 +1641,10 @@
     /* Sync toggle button visibility when no EnToggle exists in current view */
     if (!main.querySelector('[data-en-toggle="1"]')) {
       enAllBtn.hidden = true;
+      var syncBtnsEmpty = main.querySelectorAll('[data-en-all-sync="1"]');
+      for (var se = 0; se < syncBtnsEmpty.length; se++) {
+        syncBtnsEmpty[se].hidden = true;
+      }
     }
 
     if (scrollToTop) {
