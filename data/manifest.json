@@ -3,12 +3,19 @@
   "site_version": 2,
   "days_count": 12,
   "date_range": {
-    "start": "2026-12-19",
-    "end": "2027-01-01"
+    "start": "2026-12-20",
+    "end": "2027-01-02"
   },
-  "window_end": "2027-01-01",
-  "bundle_hash": "4310bfe234cee48919035b14258d8e9affc6358d5d7c8c7b6134504fd6640b78",
+  "window_end": "2027-01-02",
+  "bundle_hash": "08074961df58cb61fe5a0a1fcca6d11cbd26c71de6f53aa23c0ff7a350a0936d",
   "days": [
+    {
+      "date": "2027-01-02",
+      "weekday": "周六",
+      "tweet_count": 31,
+      "has_ainews": true,
+      "has_podcasts": true
+    },
     {
       "date": "2027-01-01",
       "weekday": "周五",
@@ -83,13 +90,6 @@
       "date": "2026-12-20",
       "weekday": "周日",
       "tweet_count": 29,
-      "has_ainews": true,
-      "has_podcasts": true
-    },
-    {
-      "date": "2026-12-19",
-      "weekday": "周六",
-      "tweet_count": 38,
       "has_ainews": true,
       "has_podcasts": true
     }
